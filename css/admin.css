@@ -1729,6 +1729,16 @@ body {
 .badge-booth   { background: rgba(90,122,90,.16); color: #3F6B3F; }
 .badge-website { background: rgba(78,62,51,.08); color: var(--admin-ink-soft); }
 .badge-unpaid  { background: rgba(180,83,9,.14); color: #9A4A08; }
+.badge-test    { background: rgba(213,176,123,.3); color: #7A5200; border: 1px dashed #b88a3c; }
+.badge-qb      { background: rgba(44,160,28,.12); color: #22701A; }
+
+/* QuickBooks Payments connection (Orders tab) */
+.qb-panel { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem 1rem;
+  margin: 0 0 1rem; padding: .75rem 1rem; border-radius: 10px; font-size: .88rem;
+  background: rgba(78,62,51,.05); border: 1px solid rgba(78,62,51,.12); color: var(--admin-ink-soft); }
+.qb-panel strong { color: var(--earth-brown); }
+.qb-panel.qb-warn { background: rgba(180,83,9,.08); border-color: rgba(180,83,9,.25); }
+.qb-panel-actions { display: flex; gap: .5rem; }
 .admin-order-notes { margin-top: .35rem; font-size: .84rem; font-style: italic; color: var(--admin-ink-soft); }
 .ticket-notes { font-size: 9pt; font-style: italic; margin-top: 3pt; }
 

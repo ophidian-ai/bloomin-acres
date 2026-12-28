@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import { setCors, getRequestUser } from '../_lib/auth.js';
 import { resolveClubCouponId, MEMBER_STATUSES, activePickupLocations, CLUB_ONLY_LOCATION_ERROR } from '../_lib/club.js';
 import { getActiveMenu, menuProblem } from '../_lib/menu.js';
+import { variationDeltas } from '../_lib/orders.js';
 
 export default async function handler(req, res) {
   console.log('[checkout] handler invoked', req.method);
@@ -67,11 +68,15 @@ export default async function handler(req, res) {
       productIds.map(id => stripe.products.retrieve(id, { expand: ['default_price'] }))
     );
 
+    // Flavor/size prices come from the catalogue, never from the browser
+    const { deltas, error: variationError } = await variationDeltas(sb, items);
+    if (variationError) return res.status(400).json({ error: variationError });
+
     const lineItems = products.map((product, idx) => {
       const item = items[idx];
       const price = product.default_price;
       if (!price) throw new Error(`No default price for product ${product.id}`);
-      const variationDelta = item.variation_delta || 0;
+      const variationDelta = item.variation_name ? deltas.get(item.stripe_product_id + '|' + item.variation_name) : 0;
       if (item.variation_name) {
         return {
           price_data: {

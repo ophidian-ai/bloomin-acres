@@ -1,7 +1,7 @@
 import Stripe from 'stripe';
 import { createClient } from '@supabase/supabase-js';
-import { Resend } from 'resend';
 import { isClubSubscription, syncClubSubscription, sendClubWelcomeOnce } from '../_lib/club.js';
+import { applyMemberOrderPerks, notifyOrderPlaced, recordReferral } from '../_lib/orders.js';
 
 export const config = { api: { bodyParser: false } };
 
@@ -141,36 +141,8 @@ export default async function handler(req, res) {
         await notifyOrderPlaced(order, orderItemRows);
       }
 
-      // Punch card: increment for active club members
-      const { data: memberRow } = await sb
-        .from('club_members')
-        .select('pending_referral_code, punch_count, status')
-        .eq('user_id', userId)
-        .maybeSingle();
-
-      if (memberRow?.status === 'active') {
-        const newCount = (memberRow.punch_count || 0) + 1;
-        if (newCount >= 10) {
-          // Award free item and reset counter
-          await sb.from('referral_rewards').insert({
-            member_id: userId,
-            milestone: 0,
-            reward_type: 'punch_card_free_item',
-            reward_value: 'Free item — earned from 10 completed orders',
-          });
-          await sb.from('club_members').update({ punch_count: 0 }).eq('user_id', userId);
-        } else {
-          await sb.from('club_members').update({ punch_count: newCount }).eq('user_id', userId);
-        }
-      }
-
-      // Credit pending club referral on first order (subscribe + order = qualified)
-      if (memberRow?.pending_referral_code) {
-        await recordReferral(sb, memberRow.pending_referral_code, userId, 'club', 10);
-        await sb.from('club_members')
-          .update({ pending_referral_code: null })
-          .eq('user_id', userId);
-      }
+      // Punch card + pending Club referral (shared with QuickBooks checkout)
+      await applyMemberOrderPerks(sb, userId);
 
       // Handle referral for regular purchase
       const referralCode = session.metadata?.referral_code;
@@ -181,103 +153,4 @@ export default async function handler(req, res) {
   }
 
   res.json({ received: true });
-}
-
-// Best-effort: never throws, so a Resend outage can't turn a paid order into a Stripe retry loop.
-async function notifyOrderPlaced(order, orderItemRows) {
-  const apiKey = process.env.RESEND_API_KEY;
-  const from = process.env.RESEND_FROM_EMAIL;
-  const to = process.env.ORDER_NOTIFICATION_EMAIL;
-  if (!apiKey || !from || !to) return;
-
-  try {
-    const resend = new Resend(apiKey);
-    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-    const total = ((order.total_amount || 0) / 100).toFixed(2);
-    const name = esc(order.customer_name || 'Guest');
-    const itemLines = orderItemRows
-      .map(i => `${i.quantity}x ${esc(i.product_name)} — $${((i.unit_amount || 0) * i.quantity / 100).toFixed(2)}`)
-      .join('<br>');
-    await resend.emails.send({
-      from,
-      to,
-      subject: `New order — ${order.customer_name || 'Guest'} — $${total}`,
-      html: `
-        <p><strong>${name}</strong> (${esc(order.customer_email || 'no email')})</p>
-        <p>${order.pickup_location_name ? `Pickup: ${esc(order.pickup_location_name)}` : ''}</p>
-        <p>${itemLines}</p>
-        <p><strong>Total: $${total}</strong></p>
-      `,
-    });
-  } catch (err) {
-    console.error('[webhook] order notification email failed:', err.message);
-  }
-}
-
-// Records a successful referral use and checks milestone thresholds
-async function recordReferral(sb, code, referredUserId, type, discountPct) {
-  // Look up referrer
-  const { data: codeRow } = await sb
-    .from('referral_codes')
-    .select('user_id')
-    .eq('code', code)
-    .maybeSingle();
-
-  if (!codeRow) return;
-
-  // Avoid duplicate referral recording for same referred user
-  const { count: existing } = await sb
-    .from('referral_uses')
-    .select('id', { count: 'exact', head: true })
-    .eq('code', code)
-    .eq('referred_id', referredUserId);
-
-  if (existing > 0) return;
-
-  await sb.from('referral_uses').insert({
-    referrer_id:  codeRow.user_id,
-    referred_id:  referredUserId,
-    code,
-    type,
-    discount_pct: discountPct,
-  });
-
-  // Check milestone thresholds (1, 3, 5) and issue rewards
-  const { count: total } = await sb
-    .from('referral_uses')
-    .select('id', { count: 'exact', head: true })
-    .eq('referrer_id', codeRow.user_id);
-
-  const rewardMap = {
-    1: { reward_type: 'bonus_discount', reward_value: '2% bonus discount for 30 days', ttlDays: 30 },
-    3: { reward_type: 'free_item',      reward_value: 'Free item credit — redeemable on any order', ttlDays: 30 },
-    5: { reward_type: 'promo_code',     reward_value: '10% off one order — single-use promo code', ttlDays: 30 },
-  };
-
-  for (const [m, reward] of Object.entries(rewardMap)) {
-    if (total === Number(m)) {
-      // Idempotency: check if reward already issued for this milestone
-      const { count: alreadyIssued } = await sb
-        .from('referral_rewards')
-        .select('id', { count: 'exact', head: true })
-        .eq('member_id', codeRow.user_id)
-        .eq('milestone', Number(m));
-
-      if (alreadyIssued === 0) {
-        await sb.from('referral_rewards').insert({
-          member_id:    codeRow.user_id,
-          milestone:    Number(m),
-          reward_type:  reward.reward_type,
-          reward_value: reward.reward_value,
-          expires_at:   reward.ttlDays ? new Date(Date.now() + reward.ttlDays * 86400000).toISOString() : null,
-        });
-      }
-
-      // Store milestone notification
-      await sb.from('site_content').upsert({
-        key:   `referral-milestone-${codeRow.user_id}-${m}`,
-        value: new Date().toISOString(),
-      }, { onConflict: 'key' });
-    }
-  }
 }

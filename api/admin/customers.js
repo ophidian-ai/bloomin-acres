@@ -66,7 +66,7 @@ async function customersView(sb) {
   const [users, profiles, orders, members] = await Promise.all([
     listAllUsers(sb),
     selectAll(sb, 'profiles', 'user_id, first_name, last_name, phone', ['birthday']),
-    selectAll(sb, 'orders', 'user_id, customer_email, customer_name, total_amount, status, created_at'),
+    selectAll(sb, 'orders', 'user_id, customer_email, customer_name, total_amount, status, created_at', ['is_test']),
     selectAll(sb, 'club_members', 'user_id, status, started_at'),
   ]);
 
@@ -82,7 +82,7 @@ async function customersView(sb) {
     const id = o.user_id || (o.customer_email ? idByEmail.get(o.customer_email.toLowerCase()) : null);
     if (!id) continue;
     if (o.customer_name && !orderNameById.has(id)) orderNameById.set(id, o.customer_name);
-    if (o.status === 'cancelled') continue;
+    if (o.status === 'cancelled' || o.is_test) continue; // test payments aren't real spend
     const s = stats.get(id) || { order_count: 0, lifetime_cents: 0, last_order_at: null };
     s.order_count += 1;
     s.lifetime_cents += o.total_amount || 0;

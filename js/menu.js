@@ -415,17 +415,48 @@
         guestSubmitBtn.disabled = true;
         guestSubmitBtn.textContent = 'Processing...';
 
+        const guestItems = items.map(i => ({
+          stripe_product_id: i.stripe_product_id,
+          variation_name: i.variation_name || '',
+          variation_delta: i.variation_delta || 0,
+          quantity: i.quantity,
+        }));
+
+        // QuickBooks Payments (when turned on): take the card here instead of
+        // sending the guest to Stripe Checkout
+        if (window.QBPay && await QBPay.provider() === 'quickbooks') {
+          // Same total the cart panel shows (guests get no discount)
+          const guestTotal = items.reduce((sum, i) => sum + ((productMap[i.stripe_product_id]?.unit_amount ?? 0) + (i.variation_delta || 0)) * i.quantity, 0);
+          closeGuestModal();
+          const result = await QBPay.pay({
+            body: { items: guestItems, guest_email: emailVal, guest_name: nameVal, pickup_location_id: guestPickupSelect.value || null },
+            cardholderName: nameVal,
+            amountLabel: fmtCurrency(guestTotal, 'usd'),
+            expectedTotal: guestTotal,
+          });
+          guestSubmitBtn.disabled = false;
+          guestSubmitBtn.textContent = 'Continue to Payment';
+          if (result.cancelled) { openGuestModal(); return; }
+          if (result.charged || result.uncertain) { showToast(result.error, true); return; }
+          if (!result.ok) {
+            if (result.off_menu?.length) dropBlockedCartLines(result.off_menu);
+            showToast(result.error, true);
+            return;
+          }
+          cartClear();
+          renderCartPanel();
+          closeCartPanel();
+          updateCartBadge();
+          showToast(result.test ? 'Test order placed — no real money moved.' : 'Order placed — thank you! See you at pickup.');
+          return;
+        }
+
         try {
           const res = await fetch('/api/stripe/guest-checkout', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              items: items.map(i => ({
-                stripe_product_id: i.stripe_product_id,
-                variation_name: i.variation_name || '',
-                variation_delta: i.variation_delta || 0,
-                quantity: i.quantity,
-              })),
+              items: guestItems,
               guest_email: emailVal,
               guest_name: nameVal,
               pickup_location_id: guestPickupSelect.value || null,
