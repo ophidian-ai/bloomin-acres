@@ -45,7 +45,7 @@ create table if not exists qb_charge_attempts (
   email        text,
   user_id      uuid,
   outcome      text not null default 'pending'
-               check (outcome in ('pending', 'captured', 'declined', 'error', 'refunded')),
+               check (outcome in ('pending', 'captured', 'declined', 'error', 'uncertain', 'invalid', 'refunded')),
   is_test      boolean not null default false,
   created_at   timestamptz not null default now(),
   updated_at   timestamptz not null default now()

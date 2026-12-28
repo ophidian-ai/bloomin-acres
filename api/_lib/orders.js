@@ -18,7 +18,7 @@ export async function variationDeltas(sb, items) {
   for (const item of items) {
     if (!item.variation_name) continue;
     const v = (byId.get(item.stripe_product_id) || []).find(x => (x?.name || '') === item.variation_name);
-    if (!v) return { error: 'An item in your basket is no longer offered in that flavor or size. Please remove it and add it again.' };
+    if (!v || v.available === false) return { error: 'An item in your basket is no longer offered in that flavor or size. Please remove it and add it again.' };
     deltas.set(item.stripe_product_id + '|' + item.variation_name, Math.round(Number(v.price_delta) || 0));
   }
   return { deltas };
@@ -36,10 +36,19 @@ export async function stockProblem(sb, items) {
     if (row.quantity !== null && row.quantity !== undefined) baseQty[row.stripe_product_id] = row.quantity;
     (row.variations || []).forEach(v => { variationQty[row.stripe_product_id + '|' + (v.name || '')] = v.quantity; });
   });
+  // Add up the basket per stock count first, so the same item split over
+  // several lines can't get past the limit
+  const wanted = new Map();
   for (const item of items) {
-    const v = variationQty[item.stripe_product_id + '|' + (item.variation_name || '')];
-    const available = v !== undefined ? v : baseQty[item.stripe_product_id];
-    if (available !== undefined && available !== null && item.quantity > available) {
+    const vKey = item.stripe_product_id + '|' + (item.variation_name || '');
+    const key = variationQty[vKey] !== undefined ? 'v:' + vKey : 'p:' + item.stripe_product_id;
+    const available = variationQty[vKey] !== undefined ? variationQty[vKey] : baseQty[item.stripe_product_id];
+    const cur = wanted.get(key) || { qty: 0, available };
+    cur.qty += Number(item.quantity) || 0;
+    wanted.set(key, cur);
+  }
+  for (const { qty, available } of wanted.values()) {
+    if (available !== undefined && available !== null && qty > available) {
       return available === 0
         ? 'An item in your cart is sold out. Please update your cart.'
         : 'An item exceeds available stock. Please update your cart.';

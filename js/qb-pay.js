@@ -201,6 +201,9 @@
           var data = r ? await r.json().catch(function () { return {}; }) : {};
           if (r && r.ok && data.ok) { close({ ok: true, order_id: data.order_id, test: !!data.test }); return; }
           var state = data.charge_state || 'uncertain'; // no answer at all = we don't know
+          // While an earlier payment is unconfirmed, only Intuit's own answer
+          // (paid / declined) or "contact us" may end the wait
+          if (pending && state === 'not_charged') state = 'uncertain';
 
           if (state === 'charged') {
             // Paid but something went wrong: a person needs to sort it out

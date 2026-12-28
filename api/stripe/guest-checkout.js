@@ -4,7 +4,7 @@ import crypto from 'crypto';
 import { findUserByEmail, fillProfileNameIfMissing } from '../_lib/auth.js';
 import { activePickupLocations, CLUB_ONLY_LOCATION_ERROR } from '../_lib/club.js';
 import { getActiveMenu, menuProblem } from '../_lib/menu.js';
-import { variationDeltas } from '../_lib/orders.js';
+import { variationDeltas, stockProblem } from '../_lib/orders.js';
 
 export default async function handler(req, res) {
   const allowedOrigin = (process.env.ALLOWED_ORIGIN || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:3000')).trim();
@@ -71,29 +71,11 @@ export default async function handler(req, res) {
     // profiles is keyed by user_id; only fills a name the account doesn't have yet
     await fillProfileNameIfMissing(sb, userId, guest_name);
 
-    // Validate stock before proceeding
+    // Validate stock before proceeding (totals per item, so splitting the
+    // same item over several lines can't get past the limit)
     const productIds = items.map(i => i.stripe_product_id);
-    const { data: detailsRows } = await sb.from('product_details').select('stripe_product_id, variations, quantity').in('stripe_product_id', productIds);
-    const stockMap = {};
-    const baseQtyMap = {};
-    (detailsRows || []).forEach(row => {
-      if (row.quantity !== null && row.quantity !== undefined) baseQtyMap[row.stripe_product_id] = row.quantity;
-      (row.variations || []).forEach(v => {
-        stockMap[row.stripe_product_id + '|' + (v.name || '')] = v.quantity;
-      });
-    });
-    for (const item of items) {
-      const key = item.stripe_product_id + '|' + (item.variation_name || '');
-      const variationQty = stockMap[key];
-      const available = variationQty !== undefined ? variationQty : baseQtyMap[item.stripe_product_id];
-      if (available !== undefined && available !== null && item.quantity > available) {
-        return res.status(400).json({
-          error: available === 0
-            ? 'An item in your cart is sold out. Please update your cart.'
-            : 'An item exceeds available stock. Please update your cart.',
-        });
-      }
-    }
+    const stockBlock = await stockProblem(sb, items);
+    if (stockBlock) return res.status(400).json({ error: stockBlock });
 
     // Fetch Stripe products to get their default price IDs
     const products = await Promise.all(

@@ -43,14 +43,18 @@ function clientIp(req) {
 
 // Counts failed + still-pending attempts in the last hour, including this
 // one (already written as pending), so parallel requests can't all slip past.
+// Basket mistakes ('invalid') don't count. Signed-in attempts are limited by
+// account + address; guest attempts by email + address, and guest rows carry
+// no account id, so nobody can lock a customer's account out by trying
+// cards as a guest with their email.
 async function tooManyAttempts(sb, { ip, email, userId }) {
   const since = new Date(Date.now() - 60 * 60 * 1000).toISOString();
   const failed = () => sb.from('qb_charge_attempts').select('id', { count: 'exact', head: true })
-    .in('outcome', ['pending', 'declined', 'error']).gte('created_at', since);
+    .in('outcome', ['pending', 'declined', 'error', 'uncertain']).gte('created_at', since);
   const checks = [];
   if (ip) checks.push(failed().eq('ip', ip));
-  if (email) checks.push(failed().eq('email', email));
   if (userId) checks.push(failed().eq('user_id', userId));
+  else if (email) checks.push(failed().eq('email', email).is('user_id', null));
   const results = await Promise.all(checks);
   if (results.some(r => r.error)) throw new Error('attempt count failed');
   return results.some(r => (r.count || 0) > MAX_FAILED_PER_HOUR);
@@ -83,6 +87,7 @@ export default async function handler(req, res) {
 
   let attemptRowId = null;
   let chargeStarted = false;
+  let resumingRequest = false; // mirrors `resuming` for the catch block below
   let capturedChargeId = null;
   const setAttempt = async fields => {
     if (!attemptRowId) return;
@@ -115,15 +120,23 @@ export default async function handler(req, res) {
     // A retry of a request that already went through (the reply was lost on
     // the way back): hand back that order instead of re-checking the cart,
     // whose stock that very order has already taken.
-    const { data: priorRows } = await sb.from('qb_charge_attempts').select('charge_id')
-      .eq('request_id', String(attempt_id)).eq('outcome', 'captured');
-    const priorCharge = (priorRows || []).find(r => r.charge_id)?.charge_id;
+    const { data: priorRows } = await sb.from('qb_charge_attempts').select('charge_id, outcome')
+      .eq('request_id', String(attempt_id));
+    const priorCharge = (priorRows || []).find(r => r.outcome === 'captured' && r.charge_id)?.charge_id;
     if (priorCharge) {
       const { data: prior } = await sb.from('orders').select('id, user_id, customer_email, is_test').eq('qb_charge_id', priorCharge).maybeSingle();
       if (prior && (authUser ? prior.user_id === userId : prior.customer_email === customerEmail)) {
         return res.json({ ok: true, order_id: prior.id, test: prior.is_test });
       }
     }
+
+    // "Check payment" after an unconfirmed charge: the card may already have
+    // been charged for this request, so it goes straight back to Intuit with
+    // the same Request-Id. It skips the limit and the menu/stock checks (the
+    // basket passed them when it was charged) and can never come back as
+    // "not charged" before Intuit has answered.
+    const resuming = (priorRows || []).some(r => r.outcome === 'uncertain');
+    resumingRequest = resuming;
 
     // ── Card-testing limit ────────────────────────────────────────────────────
     const ip = clientIp(req);
@@ -132,15 +145,24 @@ export default async function handler(req, res) {
     }).select('id').single();
     if (attemptErr) throw new Error('could not record attempt: ' + attemptErr.message);
     attemptRowId = attemptRow.id;
-    if (await tooManyAttempts(sb, { ip, email: customerEmail, userId })) {
+    if (!resuming && await tooManyAttempts(sb, { ip, email: customerEmail, userId })) {
       await setAttempt({ outcome: 'error' });
       return fail(429, 'Too many card attempts. Please wait an hour and try again, or contact us to order.');
     }
-    const notCharged = async (status, error, extra) => { await setAttempt({ outcome: 'error' }); return fail(status, error, 'not_charged', extra); };
+    const notCharged = async (status, error, extra) => {
+      if (resuming) {
+        await setAttempt({ outcome: 'uncertain' });
+        return fail(409, 'We couldn’t confirm your earlier payment. Please contact us before trying again so you aren’t charged twice.', 'charged');
+      }
+      await setAttempt({ outcome: 'invalid' });
+      return fail(status, error, 'not_charged', extra);
+    };
 
     // ── Cart checks (same rules as Stripe Checkout) ───────────────────────────
-    const menuBlock = menuProblem(await getActiveMenu(sb), items);
-    if (menuBlock) { await setAttempt({ outcome: 'error' }); return res.status(menuBlock.status).json({ ...menuBlock.body, charge_state: 'not_charged' }); }
+    if (!resuming) {
+      const menuBlock = menuProblem(await getActiveMenu(sb), items);
+      if (menuBlock) { await setAttempt({ outcome: 'invalid' }); return res.status(menuBlock.status).json({ ...menuBlock.body, charge_state: 'not_charged' }); }
+    }
 
     let hasClubAccess = false; // member or admin — 5% off and the Club-only locations
     if (authUser) {
@@ -162,7 +184,7 @@ export default async function handler(req, res) {
 
     const { deltas, error: variationError } = await variationDeltas(sb, items);
     if (variationError) return notCharged(400, variationError);
-    const stockBlock = await stockProblem(sb, items);
+    const stockBlock = resuming ? null : await stockProblem(sb, items);
     if (stockBlock) return notCharged(400, stockBlock);
 
     // ── Prices from the catalogue ─────────────────────────────────────────────
@@ -216,8 +238,7 @@ export default async function handler(req, res) {
     // Guests get an account (like Stripe guest checkout) before the card is charged
     if (!userId) {
       const { user } = await findOrCreateUserByEmail(sb, customerEmail, customerName, 'guest_checkout');
-      userId = user.id;
-      await setAttempt({ user_id: userId });
+      userId = user.id; // (the attempt row stays without an account id — see tooManyAttempts)
     }
 
     // ── Charge the card ───────────────────────────────────────────────────────
@@ -231,6 +252,10 @@ export default async function handler(req, res) {
     } catch (err) {
       // Thrown before anything was sent (no connection / token refresh failed)
       console.error('[qb-charge] charge not sent:', err.message);
+      if (resuming) {
+        await setAttempt({ outcome: 'uncertain' });
+        return fail(502, 'We still couldn’t confirm your payment. Tap “Check payment” again in a minute — you won’t be charged twice.', 'uncertain');
+      }
       await setAttempt({ outcome: 'error' });
       return fail(503, err.code === 'not_connected'
         ? 'Card payments are not set up yet. Please try again later.'
@@ -239,7 +264,7 @@ export default async function handler(req, res) {
 
     const status = charge.data?.status;
     if (charge.uncertain) {
-      await setAttempt({ outcome: 'error' });
+      await setAttempt({ outcome: 'uncertain' });
       console.error('[qb-charge] outcome unknown for', attempt_id, charge.status, qbErrorMessage(charge.data));
       return fail(502, 'We couldn’t confirm your payment. Tap “Check payment” to try again — you won’t be charged twice.', 'uncertain');
     }
@@ -321,8 +346,8 @@ export default async function handler(req, res) {
     if (capturedChargeId) {
       return fail(500, 'Your payment went through but something went wrong afterwards. Please contact us before trying again.', 'charged');
     }
-    if (chargeStarted) {
-      await setAttempt({ outcome: 'error' }).catch(() => {});
+    if (chargeStarted || resumingRequest) {
+      await setAttempt({ outcome: 'uncertain' }).catch(() => {});
       return fail(502, 'We couldn’t confirm your payment. Tap “Check payment” to try again — you won’t be charged twice.', 'uncertain');
     }
     await setAttempt({ outcome: 'error' }).catch(() => {});

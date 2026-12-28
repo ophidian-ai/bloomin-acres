@@ -200,9 +200,17 @@ async function paymentsCall(sb, path, body, requestId) {
       return { ok: false, status: 0, data: { message: err.message }, uncertain: true };
     }
   };
-  let res = await send(await getAccessToken(sb));
-  if (res.status === 401) res = await send(await getAccessToken(sb, { forceRefresh: true }));
-  if (res.uncertain) res = await send(await getAccessToken(sb));
+  // Only the first token lookup may throw (nothing has been sent yet). A 401
+  // means Intuit rejected the token, so nothing was charged and refreshing is
+  // safe. Once a send's outcome is unknown, nothing after it may throw: the
+  // re-send reuses the same token.
+  let token = await getAccessToken(sb);
+  let res = await send(token);
+  if (res.status === 401) {
+    token = await getAccessToken(sb, { forceRefresh: true });
+    res = await send(token);
+  }
+  if (res.uncertain) res = await send(token);
   return res;
 }
 
