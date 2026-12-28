@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { findUserByEmail, fillProfileNameIfMissing } from '../_lib/auth.js';
 import { activePickupLocations, CLUB_ONLY_LOCATION_ERROR } from '../_lib/club.js';
 import { getActiveMenu, menuProblem } from '../_lib/menu.js';
+import { variationDeltas, stockProblem, cartItemsProblem } from '../_lib/orders.js';
 
 export default async function handler(req, res) {
   const allowedOrigin = (process.env.ALLOWED_ORIGIN || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:3000')).trim();
@@ -22,7 +23,8 @@ export default async function handler(req, res) {
   if (!supabaseUrl || !supabaseServiceKey) return res.status(500).json({ error: 'Supabase not configured' });
 
   const { items, guest_email, guest_name } = req.body;
-  if (!items || !items.length) return res.status(400).json({ error: 'No items provided' });
+  const itemsBlock = cartItemsProblem(items);
+  if (itemsBlock) return res.status(400).json({ error: itemsBlock });
   if (!guest_email) return res.status(400).json({ error: 'Email is required' });
 
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guest_email)) {
@@ -70,40 +72,26 @@ export default async function handler(req, res) {
     // profiles is keyed by user_id; only fills a name the account doesn't have yet
     await fillProfileNameIfMissing(sb, userId, guest_name);
 
-    // Validate stock before proceeding
+    // Validate stock before proceeding (totals per item, so splitting the
+    // same item over several lines can't get past the limit)
     const productIds = items.map(i => i.stripe_product_id);
-    const { data: detailsRows } = await sb.from('product_details').select('stripe_product_id, variations, quantity').in('stripe_product_id', productIds);
-    const stockMap = {};
-    const baseQtyMap = {};
-    (detailsRows || []).forEach(row => {
-      if (row.quantity !== null && row.quantity !== undefined) baseQtyMap[row.stripe_product_id] = row.quantity;
-      (row.variations || []).forEach(v => {
-        stockMap[row.stripe_product_id + '|' + (v.name || '')] = v.quantity;
-      });
-    });
-    for (const item of items) {
-      const key = item.stripe_product_id + '|' + (item.variation_name || '');
-      const variationQty = stockMap[key];
-      const available = variationQty !== undefined ? variationQty : baseQtyMap[item.stripe_product_id];
-      if (available !== undefined && available !== null && item.quantity > available) {
-        return res.status(400).json({
-          error: available === 0
-            ? 'An item in your cart is sold out. Please update your cart.'
-            : 'An item exceeds available stock. Please update your cart.',
-        });
-      }
-    }
+    const stockBlock = await stockProblem(sb, items);
+    if (stockBlock) return res.status(400).json({ error: stockBlock });
 
     // Fetch Stripe products to get their default price IDs
     const products = await Promise.all(
       productIds.map(id => stripe.products.retrieve(id, { expand: ['default_price'] }))
     );
 
+    // Flavor/size prices come from the catalogue, never from the browser
+    const { deltas, error: variationError } = await variationDeltas(sb, items);
+    if (variationError) return res.status(400).json({ error: variationError });
+
     const lineItems = products.map((product, idx) => {
       const item = items[idx];
       const price = product.default_price;
       if (!price) throw new Error(`No default price for product ${product.id}`);
-      const variationDelta = item.variation_delta || 0;
+      const variationDelta = item.variation_name ? deltas.get(item.stripe_product_id + '|' + item.variation_name) : 0;
       if (item.variation_name) {
         return {
           price_data: {
@@ -115,10 +103,10 @@ export default async function handler(req, res) {
             },
             unit_amount: (price.unit_amount || 0) + variationDelta,
           },
-          quantity: item.quantity || 1,
+          quantity: item.quantity,
         };
       }
-      return { price: price.id, quantity: item.quantity || 1 };
+      return { price: price.id, quantity: item.quantity };
     });
 
     const origin = req.headers.origin

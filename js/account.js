@@ -73,6 +73,11 @@
     // Check for deep-link tab (e.g. ?tab=orders after Stripe redirect)
     const params = new URLSearchParams(window.location.search);
     const targetTab = params.get('tab');
+    // Just paid by card through QuickBooks (see confirmCheckout)
+    if (params.get('paid') === '1') {
+      showToast(params.get('test') === '1' ? 'Test order placed — no real money moved.' : 'Order placed — thank you!');
+      history.replaceState(null, '', 'account.html?tab=orders');
+    }
 
     const { data: { session } } = await sb.auth.getSession();
     let alreadySignedIn = !!session;
@@ -501,6 +506,7 @@
     if (!error) { cartItems = cartItems.filter(i => i.id !== id); renderCart(); showToast('Removed from cart'); }
   }
 
+  let reviewTotalCents = null; // what the review showed — QuickBooks won't charge a different amount
   async function startCheckout() {
     const overlay = document.getElementById('order-review-overlay');
     const itemsEl = document.getElementById('order-review-items');
@@ -578,6 +584,7 @@
     itemsEl.textContent = '';
     itemsEl.appendChild(frag);
     totalEl.textContent = 'Total: ' + fmt(total - discount);
+    reviewTotalCents = total - discount;
     overlay.classList.remove('hidden');
 
     const pickupField = document.getElementById('order-review-pickup');
@@ -616,10 +623,32 @@
     const btn = document.getElementById('review-confirm-btn');
     btn.disabled = true; btn.textContent = 'Redirecting\u2026';
     const items = cartItems.map(i => ({ stripe_product_id: i.stripe_product_id, quantity: i.quantity, variation_name: i.variation_name || '', variation_delta: i.variation_delta || 0 }));
+    const pickup_location_id = document.getElementById('review-pickup-location').value || null;
+
+    // QuickBooks Payments (when turned on): pay by card right here instead of
+    // going to Stripe Checkout
+    if (window.QBPay && await QBPay.provider() === 'quickbooks') {
+      overlay.classList.add('hidden');
+      const totalText = (document.getElementById('order-review-total').textContent || '').replace(/^Total:\s*/, '');
+      const result = await QBPay.pay({ body: { items, pickup_location_id }, headers: await authHeaders(), amountLabel: totalText, expectedTotal: reviewTotalCents });
+      btn.disabled = false; btn.textContent = 'Confirm & Pay';
+      if (result.cancelled) { overlay.classList.remove('hidden'); return; }
+      if (result.charged || result.uncertain) { showToast(result.error, true); loadOrders(); return; }
+      if (!result.ok) {
+        if (result.off_menu?.length) await removeUnorderableCartItems(result.off_menu);
+        if (result.menu_closed) { menuState = await getActiveMenuState(sb); renderCart(); }
+        showToast(result.error, true);
+        return;
+      }
+      cartItems = []; renderCart();
+      window.location.href = 'account.html?tab=orders&paid=1' + (result.test ? '&test=1' : '');
+      return;
+    }
+
     const r = await fetch('/api/stripe/checkout', {
       method: 'POST',
       headers: await authHeaders(),
-      body: JSON.stringify({ items, pickup_location_id: document.getElementById('review-pickup-location').value || null }),
+      body: JSON.stringify({ items, pickup_location_id }),
     }).catch(() => null);
     if (!r || !r.ok) {
       btn.disabled = false; btn.textContent = 'Confirm & Pay'; overlay.classList.add('hidden');
@@ -729,15 +758,15 @@
     el.innerHTML = list.map(order => {
       const date = new Date(order.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
       const items = (order.order_items || []).map(i =>
-        `<div class="order-item-row"><span>${i.product_name || i.stripe_product_id} × ${i.quantity}</span><span>${fmt(i.unit_amount * i.quantity)}</span></div>`
+        `<div class="order-item-row"><span>${escHtml(i.product_name || i.stripe_product_id)} × ${escHtml(i.quantity)}</span><span>${fmt(i.unit_amount * i.quantity)}</span></div>`
       ).join('');
       return `<div class="order-card">
         <div class="order-card-header">
           <div>
             <div class="order-date">${date}</div>
-            <div class="order-id">${order.id.slice(0,8)}…</div>
+            <div class="order-id">${escHtml(order.id.slice(0,8))}…</div>
           </div>
-          <span class="order-status ${order.status}">${order.status}</span>
+          <span class="order-status ${escHtml(order.status)}">${escHtml(order.status)}</span>${order.is_test ? '<span class="order-status pending" title="Test payment — no money moved">TEST</span>' : ''}
           <div class="order-total">${fmt(order.total_amount)}</div>
         </div>
         ${items ? `<div class="order-items-list">${items}</div>` : ''}

@@ -1338,7 +1338,7 @@
       const ids = new Set();
       const claimed = new Set();
       [...allOrders]
-        .filter(o => o.status !== 'cancelled')
+        .filter(o => o.status !== 'cancelled' && !o.is_test)
         .sort((a, b) => (a.created_at || '').localeCompare(b.created_at || ''))
         .forEach(o => {
           const c = customerForOrder(o);
@@ -1375,6 +1375,8 @@
             <strong>${escHtml(name)}</strong>
             <span class="customer-badge ${isBooth ? 'badge-booth' : 'badge-website'}">${isBooth ? 'Booth' : 'Website'}</span>
             ${unpaid ? '<span class="customer-badge badge-unpaid">Unpaid</span>' : ''}
+            ${order.is_test ? '<span class="customer-badge badge-test" title="QuickBooks sandbox payment — no real money moved. Left out of totals, the Prep List and Analytics.">TEST</span>' : ''}
+            ${order.qb_charge_id ? `<span class="customer-badge badge-qb" title="Paid by card through QuickBooks Payments">${order.refunded_at ? 'QuickBooks · Refunded' : 'QuickBooks'}</span>` : ''}
             ${flags.member ? '<span class="customer-badge badge-club">Club</span>' : ''}
             ${flags.birthday ? '<span class="customer-badge badge-birthday" title="First order in their 30-day birthday window — add their free treat">🎂 Birthday treat</span>' : ''}
             ${phone ? `<span class="admin-order-phone">${escHtml(phone)}</span>` : email ? `<span class="admin-order-phone">${escHtml(email)}</span>` : ''}
@@ -1391,6 +1393,7 @@
           <div class="admin-order-footer">
             <div class="admin-order-total">${fmtUSD.format((order.total_amount || 0) / 100)}</div>
             <div class="admin-order-actions">
+              ${order.qb_charge_id && !order.refunded_at ? `<button type="button" class="btn-ghost-sm btn-qb-refund" data-id="${escHtml(order.id)}" title="Give the full amount back to the card">Refund</button>` : ''}
               ${isBooth ? `<button type="button" class="btn-ghost-sm btn-toggle-paid" data-id="${escHtml(order.id)}" data-paid="${unpaid ? 'false' : 'true'}">${unpaid ? 'Mark paid' : 'Mark unpaid'}</button>` : ''}
               <select class="order-status-select status-${escHtml(order.status)}" data-id="${escHtml(order.id)}" aria-label="Order status">
                 ${['paid','fulfilled','picked_up','cancelled'].map(s =>
@@ -1416,6 +1419,33 @@
       container.querySelectorAll('.btn-toggle-paid').forEach(btn => {
         btn.addEventListener('click', () => setOrderPaid(btn.dataset.id, btn.dataset.paid !== 'true'));
       });
+      container.querySelectorAll('.btn-qb-refund').forEach(btn => {
+        btn.addEventListener('click', () => refundQbOrder(btn.dataset.id, btn));
+      });
+    }
+
+    // QuickBooks card orders: full refund to the card, then the order is
+    // cancelled (which puts its items back into stock)
+    async function refundQbOrder(orderId, btn) {
+      const order = allOrders.find(o => o.id === orderId);
+      if (!order) return;
+      const who = order.customer_name || order.customer_email || 'this customer';
+      if (!confirm(`Refund ${fmtUSD.format((order.total_amount || 0) / 100)} to ${who}'s card and cancel the order?`)) return;
+      btn.disabled = true; btn.textContent = 'Refunding…';
+      try {
+        await adminFetch('/api/qb/connect', { method: 'POST', body: JSON.stringify({ action: 'refund', order_id: orderId }) });
+      } catch (err) {
+        btn.disabled = false; btn.textContent = 'Refund';
+        showToast(err.message, true);
+        return;
+      }
+      order.status = 'cancelled';
+      order.refunded_at = new Date().toISOString();
+      treatMemo.orders = null;
+      showToast('Refunded and cancelled');
+      applyOrderFilters();
+      const detail = document.getElementById('customer-detail-view');
+      if (detail && !detail.classList.contains('hidden') && currentCustomerId) showCustomerDetail(currentCustomerId);
     }
 
     async function setOrderPaid(orderId, paid) {
@@ -1469,7 +1499,7 @@
     function renderAdminOrders() {
       const list = document.getElementById('admin-orders-list');
       const summary = document.getElementById('orders-summary');
-      const total = filteredOrders.reduce((s, o) => s + (o.total_amount || 0), 0);
+      const total = filteredOrders.reduce((s, o) => s + (o.is_test ? 0 : o.total_amount || 0), 0);
       summary.innerHTML = `<span>${filteredOrders.length} order${filteredOrders.length !== 1 ? 's' : ''}</span><span>${fmtUSD.format(total / 100)}</span>`;
 
       if (!filteredOrders.length) {
@@ -1500,8 +1530,67 @@
 
     // Lazy-load orders tab on first click
     document.querySelector('[data-tab="orders"]')?.addEventListener('click', async () => {
+      loadQbPanel();
       if (!ordersLoaded) { ordersLoaded = true; await loadAllOrders(); }
     }, { once: true });
+
+    // ── QuickBooks Payments (Orders tab) ───────────────────────────────────────
+    // Shown only once QuickBooks is switched on or its keys are set for this
+    // site. Card checkout uses QuickBooks only while it's connected here.
+    const fmtDay = iso => new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    async function qbAction(action) {
+      return adminFetch('/api/qb/connect', { method: 'POST', body: JSON.stringify({ action }) });
+    }
+    async function loadQbPanel() {
+      const panel = document.getElementById('qb-panel');
+      let st;
+      try { st = await qbAction('status'); } catch { panel.classList.add('hidden'); return; }
+      if (!st.configured && st.provider !== 'quickbooks' && !st.sandbox_blocked) { panel.classList.add('hidden'); return; }
+      const mode = st.environment === 'production' ? 'Live' : 'Sandbox (test)';
+      const checkoutOn = st.provider === 'quickbooks' && st.configured && st.connected;
+      let text, button = '';
+      if (st.sandbox_blocked) {
+        text = `<strong>QuickBooks Payments · Sandbox</strong> can’t take orders on the live site (it moves no real money). Set QB_ENV=production with the live keys to use QuickBooks here. Checkout stays on Stripe.`;
+      } else if (!st.configured) {
+        text = `<strong>QuickBooks Payments</strong> is switched on, but its keys aren’t set on this site yet. Checkout stays on Stripe.`;
+      } else if (!st.connected) {
+        text = `<strong>QuickBooks Payments · ${mode}</strong> — not connected. ${st.provider === 'quickbooks' ? 'Checkout stays on Stripe until you connect.' : ''}`;
+        button = '<button type="button" class="btn-secondary" id="qb-connect-btn">Connect QuickBooks</button>';
+      } else {
+        const soon = st.reconnect_by && new Date(st.reconnect_by) - Date.now() < 14 * 86400000;
+        text = `<strong>QuickBooks Payments · ${mode}</strong> — connected${st.connected_at ? ' since ' + escHtml(fmtDay(st.connected_at)) : ''}. ` +
+          (checkoutOn ? 'Website card payments go through QuickBooks.' : 'Checkout is still set to Stripe.') +
+          (soon ? ` <strong>Reconnect before ${escHtml(fmtDay(st.reconnect_by))}.</strong>` : '');
+        button = (soon ? '<button type="button" class="btn-secondary" id="qb-connect-btn">Reconnect</button>' : '') +
+          '<button type="button" class="btn-ghost-sm" id="qb-disconnect-btn">Disconnect</button>';
+      }
+      panel.classList.toggle('qb-warn', st.sandbox_blocked || !st.configured || !st.connected);
+      panel.innerHTML = `<div>${text}</div>${button ? `<div class="qb-panel-actions">${button}</div>` : ''}`;
+      panel.classList.remove('hidden');
+
+      document.getElementById('qb-connect-btn')?.addEventListener('click', async e => {
+        e.target.disabled = true;
+        try { const { url } = await qbAction('start'); window.location.href = url; }
+        catch (err) { e.target.disabled = false; showToast(err.message, true); }
+      });
+      document.getElementById('qb-disconnect-btn')?.addEventListener('click', async e => {
+        if (!confirm('Disconnect QuickBooks? Website card payments will switch back to Stripe Checkout until you connect again.')) return;
+        e.target.disabled = true;
+        try { await qbAction('disconnect'); showToast('QuickBooks disconnected'); }
+        catch (err) { showToast(err.message, true); }
+        loadQbPanel();
+      });
+    }
+
+    // Back from Intuit's "Connect" screen (api/qb/connect.js redirects here)
+    {
+      const qbResult = new URLSearchParams(window.location.search).get('qb');
+      if (qbResult) {
+        history.replaceState(null, '', 'admin.html');
+        document.querySelector('[data-tab="orders"]')?.click();
+        showToast(qbResult === 'connected' ? 'QuickBooks connected' : 'QuickBooks didn’t connect — please try again.', qbResult !== 'connected');
+      }
+    }
 
     // Bulk print
     document.getElementById('bulk-print-btn').addEventListener('click', () => {
@@ -2118,7 +2207,9 @@
     let printIsBulk = false;
 
     function openPrintDialog(orders, bulk = false) {
-      printOrders = orders.filter(Boolean);
+      // Bulk printing skips TEST (sandbox) orders so they never get baked; a
+      // single TEST ticket can still be printed and says TEST on it
+      printOrders = orders.filter(Boolean).filter(o => !bulk || !o.is_test);
       printIsBulk = bulk;
       const modal = document.getElementById('print-modal');
       const typeFilters = document.getElementById('print-type-filters');
@@ -2202,7 +2293,8 @@
         const items = (order.order_items || []);
         const total = (order.total_amount || 0) / 100;
         // Booth orders can be unpaid — the ticket must say so (Order Sheet rule)
-        const statusLabel = order.paid === false ? 'UNPAID'
+        const statusLabel = order.is_test ? 'TEST — DO NOT FILL'
+          : order.paid === false ? 'UNPAID'
           : order.status === 'picked_up' ? 'Picked Up' : (order.status || 'paid').charAt(0).toUpperCase() + (order.status || 'paid').slice(1);
 
         const ticket = document.createElement('div');
@@ -2333,7 +2425,7 @@
     }
 
     document.getElementById('prep-list-btn').addEventListener('click', () => {
-      const orders = filteredOrders.filter(o => o.status !== 'cancelled' && o.status !== 'picked_up');
+      const orders = filteredOrders.filter(o => o.status !== 'cancelled' && o.status !== 'picked_up' && !o.is_test);
       if (!orders.length) { showToast('Nothing to prep \u2014 no open orders in this view', true); return; }
       prepGroupsCache = buildPrepGroups(orders);
 
@@ -2495,7 +2587,7 @@
         sb.from('referral_uses').select('*'),
         sb.from('booth_sales').select('sale_date, quantity, unit_amount'),
       ]);
-      analyticsData.orders = ordersRes.data || [];
+      analyticsData.orders = (ordersRes.data || []).filter(o => !o.is_test); // QuickBooks sandbox payments
       analyticsData.members = membersRes.data || [];
       analyticsData.referralUses = refUsesRes.data || [];
       analyticsData.boothSales = salesRes.error ? [] : (salesRes.data || []);

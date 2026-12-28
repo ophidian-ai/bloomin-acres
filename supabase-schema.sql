@@ -217,12 +217,9 @@ create policy "Admin write site_content"
   on site_content for all
   using (exists (select 1 from admins where user_id = auth.uid()));
 
--- Service role (webhook) can insert orders
-create policy "Service insert orders"
-  on orders for insert with check (true);
-
-create policy "Service insert order items"
-  on order_items for insert with check (true);
+-- No INSERT policies on orders / order_items: only the server writes them,
+-- with the service role, which bypasses RLS. (A "with check (true)" policy
+-- here would let anyone with the public key create orders.)
 
 -- ─── Bread Box Club ───────────────────────────────────────────────────────────
 
@@ -267,8 +264,7 @@ create table if not exists referral_uses (
 alter table referral_uses enable row level security;
 create policy "Users read own referral uses"
   on referral_uses for select using (auth.uid() = referrer_id);
-create policy "Service insert referral uses"
-  on referral_uses for insert with check (true);
+-- (No INSERT policy: only the server records referral uses, with the service role.)
 
 -- Referral rewards (issued when a member hits a milestone)
 create table if not exists referral_rewards (
