@@ -126,14 +126,27 @@ export default async function handler(req, res) {
     // A retry of a request that already went through (the reply was lost on
     // the way back): hand back that order instead of re-checking the cart,
     // whose stock that very order has already taken.
-    const { data: priorRows } = await sb.from('qb_charge_attempts').select('charge_id, outcome, fingerprint, amount_cents, created_at')
+    const { data: priorRows, error: priorRowsErr } = await sb.from('qb_charge_attempts').select('charge_id, outcome, fingerprint, amount_cents, created_at')
       .eq('request_id', String(attempt_id));
+    if (priorRowsErr) {
+      // Without this request's history we can't rule out an earlier charge
+      return fail(502, 'We couldn’t confirm your payment. Tap “Check payment” to try again — you won’t be charged twice.', 'uncertain');
+    }
     const priorCharge = (priorRows || []).find(r => r.outcome === 'captured' && r.charge_id)?.charge_id;
     if (priorCharge) {
-      const { data: prior } = await sb.from('orders').select('id, user_id, customer_email, is_test').eq('qb_charge_id', priorCharge).maybeSingle();
+      const { data: prior, error: priorErr } = await sb.from('orders').select('id, user_id, customer_email, is_test').eq('qb_charge_id', priorCharge).maybeSingle();
+      if (priorErr) {
+        // Can't tell whether this charge has its order yet — don't guess
+        return fail(502, 'We couldn’t confirm your payment. Tap “Check payment” to try again — you won’t be charged twice.', 'uncertain');
+      }
       if (prior && (authUser ? prior.user_id === userId : prior.customer_email === customerEmail)) {
         return res.json({ ok: true, order_id: prior.id, test: prior.is_test });
       }
+      if (prior) {
+        return fail(409, 'This payment was already processed. Please refresh the page.', 'charged');
+      }
+      // Charged but no order saved yet: handled below as an unresolved attempt,
+      // which replays the charge with Intuit and saves the order
     }
 
     // "Check payment" after an unconfirmed charge: the card may already have
@@ -149,7 +162,8 @@ export default async function handler(req, res) {
     // Once Intuit has given a definite answer for this request, nothing is
     // resumable any more.
     const settled = prior.some(r => ['declined', 'refunded'].includes(r.outcome));
-    const unresolved = settled ? [] : prior.filter(r => r.outcome === 'uncertain' || (r.outcome === 'pending' && r.amount_cents != null));
+    const unresolved = settled ? [] : prior.filter(r => r.outcome === 'uncertain' || r.outcome === 'captured'
+      || (r.outcome === 'pending' && r.amount_cents != null));
     if (unresolved.some(r => r.fingerprint !== fingerprint)) {
       // Same request id, different buyer/card/basket: not a real retry
       return fail(409, 'We couldn’t confirm your earlier payment. Please contact us before trying again so you aren’t charged twice.', 'charged');
