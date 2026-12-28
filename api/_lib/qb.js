@@ -210,7 +210,14 @@ async function paymentsCall(sb, path, body, requestId) {
     token = await getAccessToken(sb, { forceRefresh: true });
     res = await send(token);
   }
-  if (res.uncertain) res = await send(token);
+  if (res.uncertain) {
+    res = await send(token);
+    // After an unknown outcome, only a real answer about the charge counts:
+    // a charge object with a status, or a card decline. Anything else (401,
+    // 408, 429, a generic error) still leaves it unknown.
+    const authoritative = !res.uncertain && (res.data?.status || (res.status === 402));
+    if (!authoritative) res = { ...res, uncertain: true };
+  }
   return res;
 }
 

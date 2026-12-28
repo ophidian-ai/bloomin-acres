@@ -3,7 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import { setCors, getRequestUser } from '../_lib/auth.js';
 import { resolveClubCouponId, MEMBER_STATUSES, activePickupLocations, CLUB_ONLY_LOCATION_ERROR } from '../_lib/club.js';
 import { getActiveMenu, menuProblem } from '../_lib/menu.js';
-import { variationDeltas, stockProblem } from '../_lib/orders.js';
+import { variationDeltas, stockProblem, cartItemsProblem } from '../_lib/orders.js';
 
 export default async function handler(req, res) {
   console.log('[checkout] handler invoked', req.method);
@@ -16,7 +16,8 @@ export default async function handler(req, res) {
   if (!secretKey) return res.status(500).json({ error: 'STRIPE_SECRET_KEY not set' });
 
   const { items, referral_code } = req.body;
-  if (!items || !items.length) return res.status(400).json({ error: 'No items provided' });
+  const itemsBlock = cartItemsProblem(items);
+  if (itemsBlock) return res.status(400).json({ error: itemsBlock });
 
   try {
     const stripe = new Stripe(secretKey);
@@ -72,10 +73,10 @@ export default async function handler(req, res) {
             },
             unit_amount: (price.unit_amount || 0) + variationDelta,
           },
-          quantity: item.quantity || 1,
+          quantity: item.quantity,
         };
       }
-      return { price: price.id, quantity: item.quantity || 1 };
+      return { price: price.id, quantity: item.quantity };
     });
 
     // Calculate cart total (cents) for minimum order check

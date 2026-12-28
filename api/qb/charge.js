@@ -25,7 +25,8 @@ import Stripe from 'stripe';
 import { setCors, serviceClient, getRequestUser, findOrCreateUserByEmail } from '../_lib/auth.js';
 import { MEMBER_STATUSES, CLUB_DISCOUNT_PCT, activePickupLocations, CLUB_ONLY_LOCATION_ERROR } from '../_lib/club.js';
 import { getActiveMenu, menuProblem } from '../_lib/menu.js';
-import { applyMemberOrderPerks, notifyOrderPlaced, sendOrderReceipt, recordReferral, stockProblem, variationDeltas } from '../_lib/orders.js';
+import crypto from 'crypto';
+import { applyMemberOrderPerks, notifyOrderPlaced, sendOrderReceipt, recordReferral, stockProblem, variationDeltas, cartItemsProblem } from '../_lib/orders.js';
 import { paymentsProvider, qbConfigured, QB_IS_TEST, createCharge, refundCharge, centsToAmount, qbErrorMessage } from '../_lib/qb.js';
 
 // Stolen-card testing: after this many failed (or unfinished) attempts in an
@@ -36,6 +37,15 @@ const MIN_CHARGE_CENTS = 50;
 const isEmail = s => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(s || ''));
 const cleanName = s => String(s || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 120) || null;
 const fmtMoney = c => '$' + (c / 100).toFixed(2);
+
+// What a "Check payment" retry must match: same buyer, same card token, same
+// basket and pickup. The page re-sends the identical request, so anything
+// different is not a genuine retry.
+function attemptFingerprint({ who, cardToken, items, pickup }) {
+  const basket = items.map(i => [i.stripe_product_id, i.variation_name || '', i.quantity]).sort((a, b) => String(a).localeCompare(String(b)));
+  return crypto.createHash('sha256').update(JSON.stringify([who, cardToken, basket, pickup || null])).digest('hex');
+}
+const MAX_RESUMES = 5;
 
 function clientIp(req) {
   return String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim() || null;
@@ -76,12 +86,8 @@ export default async function handler(req, res) {
   if (!secretKey || !sb) return fail(500, 'Server is not configured');
 
   const { items, referral_code, card_token, attempt_id, expected_total } = req.body || {};
-  if (!Array.isArray(items) || !items.length) return fail(400, 'No items provided');
-  if (items.length > 50 || items.some(i => !i?.stripe_product_id || typeof i.stripe_product_id !== 'string'
-      || !Number.isInteger(i.quantity) || i.quantity < 1 || i.quantity > 99
-      || (i.variation_name != null && typeof i.variation_name !== 'string'))) {
-    return fail(400, 'Your basket has an item we couldn’t read. Please refresh and try again.');
-  }
+  const itemsBlock = cartItemsProblem(items);
+  if (itemsBlock) return fail(400, itemsBlock);
   if (!card_token || typeof card_token !== 'string' || card_token.length > 200) return fail(400, 'Card details are missing.');
   if (!attempt_id || !/^[A-Za-z0-9-]{8,40}$/.test(String(attempt_id))) return fail(400, 'Please refresh and try again.');
 
@@ -120,7 +126,7 @@ export default async function handler(req, res) {
     // A retry of a request that already went through (the reply was lost on
     // the way back): hand back that order instead of re-checking the cart,
     // whose stock that very order has already taken.
-    const { data: priorRows } = await sb.from('qb_charge_attempts').select('charge_id, outcome')
+    const { data: priorRows } = await sb.from('qb_charge_attempts').select('charge_id, outcome, fingerprint, amount_cents, created_at')
       .eq('request_id', String(attempt_id));
     const priorCharge = (priorRows || []).find(r => r.outcome === 'captured' && r.charge_id)?.charge_id;
     if (priorCharge) {
@@ -135,13 +141,29 @@ export default async function handler(req, res) {
     // the same Request-Id. It skips the limit and the menu/stock checks (the
     // basket passed them when it was charged) and can never come back as
     // "not charged" before Intuit has answered.
-    const resuming = (priorRows || []).some(r => r.outcome === 'uncertain');
+    const fingerprint = attemptFingerprint({ who: userId || customerEmail, cardToken: card_token, items, pickup: req.body.pickup_location_id });
+    const prior = priorRows || [];
+    const recent = r => Date.now() - new Date(r.created_at).getTime() < 60 * 60 * 1000;
+    // Unresolved = marked uncertain, or a charge that was started (amount set)
+    // but never recorded an outcome (e.g. the "uncertain" write itself failed).
+    // Once Intuit has given a definite answer for this request, nothing is
+    // resumable any more.
+    const settled = prior.some(r => ['declined', 'refunded'].includes(r.outcome));
+    const unresolved = settled ? [] : prior.filter(r => r.outcome === 'uncertain' || (r.outcome === 'pending' && r.amount_cents != null));
+    if (unresolved.some(r => r.fingerprint !== fingerprint)) {
+      // Same request id, different buyer/card/basket: not a real retry
+      return fail(409, 'We couldn’t confirm your earlier payment. Please contact us before trying again so you aren’t charged twice.', 'charged');
+    }
+    const resuming = unresolved.some(recent);
+    if (resuming && prior.length > MAX_RESUMES) {
+      return fail(409, 'We still couldn’t confirm your payment. Please contact us before trying again so you aren’t charged twice.', 'charged');
+    }
     resumingRequest = resuming;
 
     // ── Card-testing limit ────────────────────────────────────────────────────
     const ip = clientIp(req);
     const { data: attemptRow, error: attemptErr } = await sb.from('qb_charge_attempts').insert({
-      request_id: String(attempt_id), ip, email: customerEmail, user_id: userId || null, outcome: 'pending', is_test: QB_IS_TEST,
+      request_id: String(attempt_id), fingerprint, ip, email: customerEmail, user_id: userId || null, outcome: 'pending', is_test: QB_IS_TEST,
     }).select('id').single();
     if (attemptErr) throw new Error('could not record attempt: ' + attemptErr.message);
     attemptRowId = attemptRow.id;
@@ -263,7 +285,7 @@ export default async function handler(req, res) {
     }
 
     const status = charge.data?.status;
-    if (charge.uncertain) {
+    if (charge.uncertain || (resuming && !charge.ok && status !== 'DECLINED')) {
       await setAttempt({ outcome: 'uncertain' });
       console.error('[qb-charge] outcome unknown for', attempt_id, charge.status, qbErrorMessage(charge.data));
       return fail(502, 'We couldn’t confirm your payment. Tap “Check payment” to try again — you won’t be charged twice.', 'uncertain');

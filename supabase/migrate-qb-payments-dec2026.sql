@@ -39,6 +39,7 @@ create trigger qb_connection_updated_at
 create table if not exists qb_charge_attempts (
   id           bigserial primary key,
   request_id   text,                 -- Intuit Request-Id (idempotency key)
+  fingerprint  text,                 -- hash of buyer + card token + basket; a retry must match
   charge_id    text,                 -- Intuit charge id once known
   amount_cents integer,
   ip           text,
@@ -50,10 +51,21 @@ create table if not exists qb_charge_attempts (
   created_at   timestamptz not null default now(),
   updated_at   timestamptz not null default now()
 );
+-- Re-runs: make sure an older copy of the table has every column and the
+-- current list of outcomes
+alter table qb_charge_attempts add column if not exists request_id   text;
+alter table qb_charge_attempts add column if not exists fingerprint  text;
+alter table qb_charge_attempts add column if not exists charge_id    text;
+alter table qb_charge_attempts add column if not exists amount_cents integer;
+alter table qb_charge_attempts drop constraint if exists qb_charge_attempts_outcome_check;
+alter table qb_charge_attempts add constraint qb_charge_attempts_outcome_check
+  check (outcome in ('pending', 'captured', 'declined', 'error', 'uncertain', 'invalid', 'refunded'));
+
 create index if not exists qb_charge_attempts_ip_idx     on qb_charge_attempts (ip, created_at);
 create index if not exists qb_charge_attempts_email_idx  on qb_charge_attempts (email, created_at);
 create index if not exists qb_charge_attempts_user_idx   on qb_charge_attempts (user_id, created_at);
 create index if not exists qb_charge_attempts_charge_idx on qb_charge_attempts (charge_id);
+create index if not exists qb_charge_attempts_req_idx    on qb_charge_attempts (request_id);
 alter table qb_charge_attempts enable row level security;
 revoke all on qb_charge_attempts from anon, authenticated;
 

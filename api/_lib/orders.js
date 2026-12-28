@@ -3,6 +3,17 @@
 // (The perks, email and referral helpers moved unchanged from api/stripe/webhook.js.)
 import { Resend } from 'resend';
 
+// The basket shape every checkout accepts: 1–50 lines, each a product id
+// string, a whole quantity from 1 to 99, and an optional flavor name.
+// Returns a customer message, or null when it's fine.
+export function cartItemsProblem(items) {
+  if (!Array.isArray(items) || !items.length) return 'No items provided';
+  const bad = items.length > 50 || items.some(i => !i || typeof i.stripe_product_id !== 'string' || !i.stripe_product_id
+    || !Number.isInteger(i.quantity) || i.quantity < 1 || i.quantity > 99
+    || (i.variation_name != null && typeof i.variation_name !== 'string'));
+  return bad ? 'Your basket has an item we couldn’t read. Please refresh and try again.' : null;
+}
+
 // Flavor/size price differences come from Admin → Catalogue
 // (product_details.variations[].price_delta, in cents), never from the
 // browser, which could send any number. A variation name that isn't in the
@@ -44,7 +55,8 @@ export async function stockProblem(sb, items) {
     const key = variationQty[vKey] !== undefined ? 'v:' + vKey : 'p:' + item.stripe_product_id;
     const available = variationQty[vKey] !== undefined ? variationQty[vKey] : baseQty[item.stripe_product_id];
     const cur = wanted.get(key) || { qty: 0, available };
-    cur.qty += Number(item.quantity) || 0;
+    if (!Number.isInteger(item.quantity) || item.quantity < 1) return 'Your basket has an item we couldn’t read. Please refresh and try again.';
+    cur.qty += item.quantity;
     wanted.set(key, cur);
   }
   for (const { qty, available } of wanted.values()) {

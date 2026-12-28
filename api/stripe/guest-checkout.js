@@ -4,7 +4,7 @@ import crypto from 'crypto';
 import { findUserByEmail, fillProfileNameIfMissing } from '../_lib/auth.js';
 import { activePickupLocations, CLUB_ONLY_LOCATION_ERROR } from '../_lib/club.js';
 import { getActiveMenu, menuProblem } from '../_lib/menu.js';
-import { variationDeltas, stockProblem } from '../_lib/orders.js';
+import { variationDeltas, stockProblem, cartItemsProblem } from '../_lib/orders.js';
 
 export default async function handler(req, res) {
   const allowedOrigin = (process.env.ALLOWED_ORIGIN || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:3000')).trim();
@@ -23,7 +23,8 @@ export default async function handler(req, res) {
   if (!supabaseUrl || !supabaseServiceKey) return res.status(500).json({ error: 'Supabase not configured' });
 
   const { items, guest_email, guest_name } = req.body;
-  if (!items || !items.length) return res.status(400).json({ error: 'No items provided' });
+  const itemsBlock = cartItemsProblem(items);
+  if (itemsBlock) return res.status(400).json({ error: itemsBlock });
   if (!guest_email) return res.status(400).json({ error: 'Email is required' });
 
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guest_email)) {
@@ -102,10 +103,10 @@ export default async function handler(req, res) {
             },
             unit_amount: (price.unit_amount || 0) + variationDelta,
           },
-          quantity: item.quantity || 1,
+          quantity: item.quantity,
         };
       }
-      return { price: price.id, quantity: item.quantity || 1 };
+      return { price: price.id, quantity: item.quantity };
     });
 
     const origin = req.headers.origin
