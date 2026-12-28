@@ -155,6 +155,10 @@ export default async function handler(req, res) {
       return fail(409, 'We couldn’t confirm your earlier payment. Please contact us before trying again so you aren’t charged twice.', 'charged');
     }
     const resuming = unresolved.some(recent);
+    if (unresolved.length && !resuming) {
+      // Unconfirmed for over an hour: never re-check it as a fresh payment
+      return fail(409, 'We couldn’t confirm your earlier payment. Please contact us before trying again so you aren’t charged twice.', 'charged');
+    }
     if (resuming && prior.length > MAX_RESUMES) {
       return fail(409, 'We still couldn’t confirm your payment. Please contact us before trying again so you aren’t charged twice.', 'charged');
     }
